@@ -74,35 +74,56 @@ await cdp.withDedicatedTab({ url: 'https://example.com', ownerTag: 'agent-A' }, 
 });
 ```
 
-## Multi-agent concurrency (0.6.0+)
+## Multi-agent single-port concurrency (0.6.0–0.9.0)
 
-When several agents share one debug browser, they used to fight over the same tab and foreground focus. This release merges GcWebAuto’s serverless lock model:
+One dedicated debug browser port can drive multiple pages concurrently over a single multiplexed CDP WebSocket (`connectBrowser()` + flat `sessionId`s):
 
-| Mechanism | API | Role |
+| Mechanism | API / CLI | Role |
 | --- | --- | --- |
-| Target lease | `acquireTargetLease` / `withDedicatedTab` | One task per `targetId`; conflict throws `CDP_TARGET_LEASED` |
+| Target lease | `acquireTargetLease` / `withDedicatedTab` / `withLeasedTarget` | One task per `targetId`; conflict throws `CDP_TARGET_LEASED` |
 | UI short lock | `withUiLock` (auto via `page.autoUiLock`) | Serialize click / fill / drag / key / screenshot on one port |
-| Activate tab | `activateTarget` | Bring the leased tab to the front inside the UI lock |
+| Non-stealing attach | `activate: 'on-demand' \| 'never' \| 'always'` | Default `'on-demand'` enables `Emulation.setFocusEmulationEnabled` without stealing OS/tab focus on attach |
+| Single-port runner | `runConcurrentTabs(tasks, opts)` / `automation.browser.runConcurrentTabs` | Cross-origin parallel execution over one WS; same-origin serial by default (`allowSameOriginParallel: true` in read-only mode) |
+| CLI tab allocation | `browser open <url> [--new-tab] [--background]` & `browser locks` | Allocate isolated `targetId`s and inspect active leases / UI lock before pinning `--target <id>` |
 
-Recommended pattern:
+Recommended JS pattern (one browser connection, multiple concurrent tabs):
 
 ```js
 const cdp = require('./lib/cdp');
-await cdp.withDedicatedTab({ url: 'about:blank', ownerTag: 'agent-A' }, async (page, { targetId }) => {
-  // page.autoUiLock === true；fillNative / clickByBox 等会自动排队
-  await cdp.fillNative(page, '#q', 'text', 'location.href === "about:blank"');
-});
+const results = await cdp.runConcurrentTabs([
+  { id: 'site-a', url: 'https://site-a.example.com', fn: async (page) => cdp.snapshotText(page, 'true') },
+  { id: 'site-b', url: 'https://site-b.example.com', fn: async (page) => cdp.snapshotText(page, 'true') },
+], { maxConcurrency: 4 });
+```
+
+CLI concurrent pattern (run from parallel terminals/agents against one port):
+
+```powershell
+node cli/agent.cjs --scene k3 browser open https://site-a.example.com --new-tab --background
+node cli/agent.cjs --scene k3 browser open https://site-b.example.com --new-tab --background
+node cli/agent.cjs --scene k3 browser snap --target <TARGET_ID_A>
+node cli/agent.cjs --scene k3 browser snap --target <TARGET_ID_B>
+node cli/agent.cjs --scene k3 browser locks
 ```
 
 Same site + same account writes must still be serial at the business layer. Heavy or multi-account work should use another `-Scene` / port. Lock files: `%LOCALAPPDATA%\AgentBrowserBridge\locks` (`BROWSER_BRIDGE_LOCK_DIR` for tests).
 
-## Start Edge
+## Start Edge & Chrome (with Hidden-Desktop / Ghost Guard)
+
+Check status first without spawning a process:
+
+    pwsh -NoProfile -File .\lib\profile\Start-DebugBrowser.ps1 -Browser Edge -Scene K3Cloud -Port 9224 -CheckOnly -Json
+
+Provision or repair standardized desktop shortcuts (safe from isolated Agent terminals):
+
+    pwsh -NoProfile -File .\lib\profile\Setup-DebugShortcuts.ps1 -Browser Edge -Scene K3Cloud -Port 9224
+
+Start from an interactive desktop (`WinSta0\Default`):
 
     pwsh -NoProfile -File .\lib\profile\Start-DebugBrowser.ps1 -Browser Edge -Port 9224
-
-## Start Chrome
-
     pwsh -NoProfile -File .\lib\profile\Start-DebugBrowser.ps1 -Browser Chrome -Port 9222
+
+If invoked from an isolated Agent desktop (`WinSta0\exebox-*`) or `KILL_ON_JOB_CLOSE` job, `Start-DebugBrowser.ps1` fails fast with `ERR_HIDDEN_DESKTOP_LAUNCH` (instead of spawning an invisible ghost browser that locks the profile) and tells the user to double-click the desktop shortcut.
 
 If both are running at once, use different ports and different profile folders. The default profile folders are under %LOCALAPPDATA%\AgentBrowserBridge\profiles, outside this repository.
 

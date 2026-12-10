@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "bindAddress": "127.0.0.1",
+  "profileDirPrefix": "AgentBrowserBridge\\profiles",
+  "commonFlags": [
+    "--remote-allow-origins=http://agent-browser-bridge.invalid",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding"
+  ],
+  "forbiddenDefaultFlags": [
+    "--disable-web-security",
+    "--ignore-certificate-errors",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-blink-features=AutomationControlled",
+    "--headless",
+    "--proxy-server"
+  ],
+  "browsers": {
+    "Edge": {
+      "defaultPort": 9224,
+      "defaultProfileRoot": "",
+      "isolateNamedScenes": true,
+      "shortcutName": "EdgeDebug.lnk",
+      "description": "AgentBrowserBridge Edge Debug (CDP 9224)"
+    },
+    "Chrome": {
+      "defaultPort": 9222,
+      "defaultProfileRoot": "",
+      "isolateNamedScenes": true,
+      "shortcutName": "ChromeDebug.lnk",
+      "description": "AgentBrowserBridge Chrome Debug (CDP 9222)"
+    }
+  }
+}

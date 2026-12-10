@@ -6,13 +6,16 @@ const path = require('node:path');
 const { sleep } = require('../lib/cdp/client');
 const {
   resolveLockDir,
+  verifyPort,
   isProcessAlive,
   createFileLock,
   acquireTargetLease,
+  listActiveLeases,
   withUiLock,
   activateTarget,
   withDedicatedTab,
   withLeasedTarget,
+  runConcurrentTabs,
 } = require('../lib/cdp/concurrency');
 
 const testLockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-browser-bridge-concurrency-'));
@@ -311,4 +314,225 @@ test('withLeasedTarget attaches to existing tab by urlIncludes and never closes 
   });
   assert.equal(gotId, 'k3-main-tab');
   assert.equal(closedTargets.length, 0);
+});
+
+test('verifyPort allows explicit port when env is unconfigured and rejects mismatch when CDP_HTTP is set', () => {
+  const prevCdpHttp = process.env.CDP_HTTP;
+  const prevReq = process.env.BROWSER_BRIDGE_REQUIRE_INSTANCE;
+  delete process.env.CDP_HTTP;
+  delete process.env.BROWSER_BRIDGE_REQUIRE_INSTANCE;
+  try {
+    assert.equal(verifyPort(19996), 19996);
+    process.env.CDP_HTTP = 'http://127.0.0.1:9224';
+    assert.equal(verifyPort(9224), 9224);
+    assert.throws(() => verifyPort(9222), (err) => err.code === 'CDP_PORT_MISMATCH' && err.port === 9222 && err.configuredPort === 9224);
+  } finally {
+    if (prevCdpHttp === undefined) delete process.env.CDP_HTTP;
+    else process.env.CDP_HTTP = prevCdpHttp;
+    if (prevReq === undefined) delete process.env.BROWSER_BRIDGE_REQUIRE_INSTANCE;
+    else process.env.BROWSER_BRIDGE_REQUIRE_INSTANCE = prevReq;
+  }
+});
+
+test('withDedicatedTab and withLeasedTarget do not activate target on attach in default on-demand mode and toggle focus emulation', async () => {
+  const calls = [];
+  const fakeBrowser = {
+    send: async (method, params, sessionId) => {
+      calls.push({ method, params, sessionId });
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: [
+            { targetId: 'tab-ondemand-1', type: 'page', title: 'App', url: 'https://app.example.test/' },
+          ],
+        };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: 'sess-od-1' };
+      return {};
+    },
+    close: () => {},
+    isDead: () => null,
+    on: () => () => {},
+    ready: Promise.resolve(),
+  };
+
+  await withLeasedTarget(fakeBrowser, { id: 'tab-ondemand-1' }, { port: 9224 }, async (page) => {
+    assert.equal(page.activateMode, 'on-demand');
+  });
+
+  assert.equal(calls.filter((c) => c.method === 'Target.activateTarget').length, 0);
+  const focusCalls = calls.filter((c) => c.method === 'Emulation.setFocusEmulationEnabled');
+  assert.deepEqual(focusCalls.map((c) => c.params.enabled), [true, false]);
+});
+
+test('listActiveLeases reports live target leases and UI lock while filtering stale locks by default', () => {
+  const lease = acquireTargetLease({ port: 9240, targetId: 'tab-live-1', ownerTag: 'agent-a' });
+  const stalePath = path.join(resolveLockDir(), 'target-9240-tab-dead-1.lock');
+  fs.mkdirSync(stalePath, { recursive: true });
+  fs.writeFileSync(path.join(stalePath, 'owner.json'), JSON.stringify({
+    pid: 99999999,
+    port: 9240,
+    resource: 'target:tab-dead-1',
+    token: 'dead-tok',
+    ownerTag: 'dead-agent',
+    acquiredAt: Date.now() - 5000,
+    expiresAt: Date.now() + 60000,
+  }));
+
+  try {
+    const activeOnly = listActiveLeases({ port: 9240 });
+    assert.equal(activeOnly.targetLeases.length, 1);
+    assert.equal(activeOnly.targetLeases[0].targetId, 'tab-live-1');
+    assert.equal(activeOnly.targetLeases[0].ownerTag, 'agent-a');
+    assert.equal(activeOnly.targetLeases[0].stale, false);
+
+    const withStale = listActiveLeases({ port: 9240, includeStale: true });
+    assert.equal(withStale.targetLeases.length, 2);
+    const dead = withStale.targetLeases.find((l) => l.targetId === 'tab-dead-1');
+    assert.ok(dead && dead.stale === true);
+  } finally {
+    lease.release();
+    try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('runConcurrentTabs runs cross-origin tabs in parallel over one browser WS, serializes same-origin by default, and supports allowSameOriginParallel', async () => {
+  let seq = 0;
+  const targets = new Map();
+  const createdUrls = [];
+  const closedIds = [];
+  const fakeBrowser = {
+    send: async (method, params) => {
+      if (method === 'Target.getTargets') {
+        return { targetInfos: [...targets.values()] };
+      }
+      if (method === 'Target.createTarget') {
+        const id = `conc-tab-${++seq}`;
+        createdUrls.push(params.url);
+        targets.set(id, { targetId: id, type: 'page', title: id, url: params.url });
+        return { targetId: id };
+      }
+      if (method === 'Target.attachToTarget') {
+        return { sessionId: `sess-${params.targetId}` };
+      }
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { href: 'https://loaded.test/', ready: 'complete' } } };
+      }
+      if (method === 'Target.closeTarget') {
+        closedIds.push(params.targetId);
+        targets.delete(params.targetId);
+        return {};
+      }
+      return {};
+    },
+    close: () => {},
+    isDead: () => null,
+    on: () => () => {},
+    ready: Promise.resolve(),
+  };
+
+  // 1. Cross-origin tasks run concurrently (overlap in time) and isolate errors
+  const timeline = [];
+  const crossResults = await runConcurrentTabs([
+    {
+      id: 'site-a',
+      url: 'https://alpha.example.test/page',
+      keepOpen: false,
+      fn: async (page) => {
+        const start = Date.now();
+        await sleep(80);
+        const end = Date.now();
+        timeline.push({ id: 'site-a', start, end, targetId: page.targetId });
+        return 'ok-a';
+      },
+    },
+    {
+      id: 'site-b',
+      url: 'https://beta.example.test/page',
+      keepOpen: false,
+      fn: async (page) => {
+        const start = Date.now();
+        await sleep(80);
+        const end = Date.now();
+        timeline.push({ id: 'site-b', start, end, targetId: page.targetId });
+        return 'ok-b';
+      },
+    },
+    {
+      id: 'site-err',
+      url: 'https://gamma.example.test/page',
+      keepOpen: false,
+      fn: async () => {
+        const err = new Error('tab boom');
+        err.code = 'BOOM';
+        throw err;
+      },
+    },
+  ], { browser: fakeBrowser, port: 9241, maxConcurrency: 3 });
+
+  assert.equal(crossResults.length, 3);
+  assert.equal(crossResults[0].ok, true);
+  assert.equal(crossResults[0].value, 'ok-a');
+  assert.equal(crossResults[1].ok, true);
+  assert.equal(crossResults[1].value, 'ok-b');
+  assert.equal(crossResults[2].ok, false);
+  assert.equal(crossResults[2].error.code, 'BOOM');
+  assert.notEqual(crossResults[0].targetId, crossResults[1].targetId);
+  const tA = timeline.find((x) => x.id === 'site-a');
+  const tB = timeline.find((x) => x.id === 'site-b');
+  assert.ok(Math.max(tA.start, tB.start) < Math.min(tA.end, tB.end), 'Cross-origin tabs should overlap in execution');
+
+  // 2. Same-origin tasks serialize by default (allowSameOriginParallel: false)
+  const sameOriginSerial = [];
+  await runConcurrentTabs([
+    {
+      id: 'same-1',
+      url: 'https://same.example.test/1',
+      fn: async () => {
+        const start = Date.now();
+        await sleep(60);
+        sameOriginSerial.push({ id: 'same-1', start, end: Date.now() });
+      },
+    },
+    {
+      id: 'same-2',
+      url: 'https://same.example.test/2',
+      fn: async () => {
+        const start = Date.now();
+        await sleep(60);
+        sameOriginSerial.push({ id: 'same-2', start, end: Date.now() });
+      },
+    },
+  ], { browser: fakeBrowser, port: 9241, maxConcurrency: 4, allowSameOriginParallel: false });
+  assert.ok(sameOriginSerial[1].start >= sameOriginSerial[0].end - 10, 'Same-origin tasks must serialize by default');
+
+  // 3. Same-origin tasks run in parallel on distinct tabs when allowSameOriginParallel: true
+  const sameOriginParallel = [];
+  const parallelRes = await runConcurrentTabs([
+    {
+      id: 'par-1',
+      url: 'https://parallel.example.test/1',
+      fn: async () => {
+        const start = Date.now();
+        await sleep(80);
+        sameOriginParallel.push({ id: 'par-1', start, end: Date.now() });
+        return 1;
+      },
+    },
+    {
+      id: 'par-2',
+      url: 'https://parallel.example.test/2',
+      fn: async () => {
+        const start = Date.now();
+        await sleep(80);
+        sameOriginParallel.push({ id: 'par-2', start, end: Date.now() });
+        return 2;
+      },
+    },
+  ], { browser: fakeBrowser, port: 9241, maxConcurrency: 4, allowSameOriginParallel: true });
+  assert.notEqual(parallelRes[0].targetId, parallelRes[1].targetId);
+  assert.ok(
+    Math.max(sameOriginParallel[0].start, sameOriginParallel[1].start) < Math.min(sameOriginParallel[0].end, sameOriginParallel[1].end),
+    'allowSameOriginParallel should run same-origin tabs concurrently'
+  );
+  assert.ok(closedIds.length >= 2, 'Parallel temporary tabs should close cleanly when keepOpen=false');
 });

@@ -100,8 +100,10 @@ Examples:
 Options: --app <alias|exe>, --text <visibleText>, [--region full|header|sidebar|messages|composer], [--scroll-retries N], [--click-mode physical_restore|message], [--no-restore-cursor], [--no-ripple]`,
   'desktop:ensure-ready': `desktop ensure-ready
 Options: --app <alias|exe>, [--window-id w-...], [--title-includes substr], [--launch], [--focus|--no-focus], [--no-restore]`,
-  browser: `Browser subcommands (node cli/agent.cjs [--scene k3] browser <subcommand> ...):
-  scenes | tabs | snap | read | click | hover | hover-click | fill | type | select | wait | press | shot | close`,
+  browser: `Browser subcommands (node cli/agent.cjs [--scene chrome] browser <subcommand> ...):
+  scenes | tabs | locks | open | snap | read | click | hover | hover-click | fill | type | select | wait | press | shot | close
+  Multi-tab concurrency: use "browser open <url> --new-tab --background" to get isolated targetIds, then pin actions with "--target <id>".
+  Company default: --scene chrome (C:\\ChromeDebugProfile @ 9222) when that profile exists.`,
   route: `route: choose optimal automation channel
   Structured: node cli/agent.cjs route --url https://... | --app notepad.exe | --file data.csv
   Quick hint: node cli/agent.cjs route "对微信窗口截图并发消息"`,
@@ -122,8 +124,10 @@ Single canonical CLI — do NOT call legacy PowerShell helpers or spawn per-step
   node cli/agent.cjs doctor [--scene smoke]
   node cli/agent.cjs route --url https://example.com | --app notepad.exe | --file data.csv
   node cli/agent.cjs browser scenes
-  node cli/agent.cjs --scene k3 browser tabs
-  node cli/agent.cjs --scene smoke browser snap --open-url https://example.com [--find KW] [--all]
+  node cli/agent.cjs --scene chrome browser tabs
+  node cli/agent.cjs --scene chrome browser locks [--all]
+  node cli/agent.cjs --scene chrome browser open https://example.com [--new-tab] [--background]
+  node cli/agent.cjs --scene chrome browser snap --open-url https://example.com [--find KW] [--all]
   node cli/agent.cjs --scene smoke browser read e1
   node cli/agent.cjs --write --scene smoke browser click e3 [--box] [--no-diff]
   node cli/agent.cjs --write --scene smoke browser hover ".todo-list li"
@@ -156,6 +160,7 @@ Single canonical CLI — do NOT call legacy PowerShell helpers or spawn per-step
   node cli/agent.cjs run --file trusted-workflow.cjs
 
 Browser options: --url <substr>, --open-url <https://...>, --target <id>, --guard <expr>,
+                 --new-tab (open fresh tab), --background (keep tab unfocused),
                  --find <kw>, --selector <sel>, --all (include non-interactive nodes),
                  --box (box mouse click), --no-diff (skip post-action snapshot/diff),
                  --enter, --stdin, --env <VAR>, --out <path>
@@ -243,6 +248,8 @@ function parseBrowserSubArgs(args) {
     box: false,
     enter: false,
     noDiff: false,
+    newTab: false,
+    background: false,
     fromStdin: false,
     envVar: '',
   };
@@ -261,6 +268,8 @@ function parseBrowserSubArgs(args) {
     else if (a === '--box') flags.box = true;
     else if (a === '--enter') flags.enter = true;
     else if (a === '--no-diff') flags.noDiff = true;
+    else if (a === '--new-tab') flags.newTab = true;
+    else if (a === '--background') flags.background = true;
     else if (a === '--stdin') flags.fromStdin = true;
     else if (a.startsWith('--')) throw fail('INVALID_ARGS', `Unknown browser option ${a}`);
     else pos.push(a);
@@ -310,7 +319,7 @@ function attachSnapshotAndDiff(cdp, prevState, after) {
 async function executeBrowserCommand(options, args, sceneSpec) {
   if (!args.length || args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
     if (!args.length) {
-      throw fail('INVALID_ARGS', 'browser requires a subcommand (scenes|tabs|snap|read|click|hover|hover-click|fill|type|select|wait|close|press|shot)');
+      throw fail('INVALID_ARGS', 'browser requires a subcommand (scenes|tabs|locks|open|snap|read|click|hover|hover-click|fill|type|select|wait|close|press|shot)');
     }
     return { helpText: getSubcommandHelp('browser') };
   }
@@ -337,10 +346,110 @@ async function executeBrowserCommand(options, args, sceneSpec) {
     }
     await cdp.identity.verify();
     const raw = await cdp.listTargets();
+    const leases = cdp.listActiveLeases({ port: cfg.port });
+    const leaseByTarget = new Map(leases.targetLeases.map(l => [l.targetId, l]));
     const tabs = (raw || [])
       .filter(t => t.type === 'page' && !String(t.url || '').startsWith('devtools://'))
-      .map(t => ({ id: t.id, title: t.title, url: t.url }));
-    return { port: cfg.port, count: tabs.length, tabs };
+      .map(t => {
+        const lease = leaseByTarget.get(t.id);
+        return {
+          id: t.id,
+          title: t.title,
+          url: t.url,
+          leased: Boolean(lease),
+          ...(lease ? { leaseOwner: lease.ownerTag, leasePid: lease.pid } : {}),
+        };
+      });
+    return {
+      port: cfg.port,
+      count: tabs.length,
+      uiLock: leases.uiLock ? { pid: leases.uiLock.pid, ownerTag: leases.uiLock.ownerTag } : null,
+      tabs,
+    };
+  }
+
+  if (sub === 'locks') {
+    if (pos.length) throw fail('INVALID_ARGS', 'browser locks takes no positional arguments');
+    const cdp = require('../lib/cdp');
+    const cfg = cdp.resolveConfig();
+    if (!cfg.strict || !cfg.profile || !cfg.browser || !cfg.proxy || cfg.attachExisting) {
+      throw fail('BROWSER_NOT_CONFIGURED', 'Configure a strict dedicated browser identity or pass --scene <name>');
+    }
+    await cdp.identity.verify();
+    return cdp.listActiveLeases({ port: cfg.port, includeStale: flags.all });
+  }
+
+  if (sub === 'open') {
+    if (pos.length !== 1) throw fail('INVALID_ARGS', 'browser open requires <https://...|about:blank>');
+    const targetUrl = String(pos[0] || '').trim();
+    if (!/^https?:\/\//i.test(targetUrl) && targetUrl !== 'about:blank') {
+      throw fail('INVALID_ARGS', 'browser open only accepts http(s):// URLs or about:blank');
+    }
+    return exclusiveLock(options, async () => {
+      const cdp = require('../lib/cdp');
+      const cfg = cdp.resolveConfig();
+      if (!cfg.strict || !cfg.profile || !cfg.browser || !cfg.proxy || cfg.attachExisting) {
+        throw fail('BROWSER_NOT_CONFIGURED', 'Configure a strict dedicated browser identity or pass --scene <name>');
+      }
+      await cdp.identity.verify();
+      const background = flags.background || options.mode !== 'exclusive';
+      const browser = await cdp.connectBrowser({ quiet: true });
+      try {
+        let targetId = null;
+        let reused = false;
+        if (!flags.newTab && targetUrl !== 'about:blank') {
+          const raw = await cdp.listTargets(browser);
+          const leasedIds = new Set(cdp.listActiveLeases({ port: cfg.port }).targetLeases.map(l => l.targetId));
+          const hit = (raw || []).find(t => (
+            t.type === 'page'
+            && !leasedIds.has(t.id)
+            && !t.attached
+            && String(t.url || '') === targetUrl
+          ));
+          if (hit) {
+            targetId = hit.id;
+            reused = true;
+          }
+        }
+        if (!targetId) {
+          const created = await browser.send('Target.createTarget', { url: targetUrl, background });
+          targetId = created.targetId;
+        }
+        let info = { url: targetUrl, title: '' };
+        let session = null;
+        try {
+          session = await cdp.attachTarget(browser, targetId);
+          if (targetUrl !== 'about:blank') {
+            const deadline = Date.now() + Math.min(10000, Number(options.timeoutMs) || 5000);
+            while (Date.now() < deadline) {
+              const state = await session.evalChecked(
+                'typeof location !== "undefined" && typeof document !== "undefined" ? { url: String(location.href || ""), title: String(document.title || ""), ready: String(document.readyState || "") } : null'
+              ).catch(() => null);
+              if (state && state.url && state.url !== 'about:blank' && state.ready === 'complete') {
+                info = { url: state.url, title: state.title };
+                break;
+              }
+              if (state && state.url) info = { url: state.url, title: state.title || '' };
+              await cdp.sleep(35);
+            }
+          }
+        } finally {
+          if (session) {
+            try { await session.closeAsync(); } catch {}
+          }
+        }
+        return {
+          port: cfg.port,
+          targetId,
+          url: info.url,
+          title: info.title,
+          reused,
+          background,
+        };
+      } finally {
+        browser.close();
+      }
+    });
   }
 
   if (sub === 'close') {

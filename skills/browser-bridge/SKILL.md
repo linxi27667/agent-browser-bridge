@@ -17,6 +17,9 @@ Read `AGENTS.md` and `docs/automation.md`. Always start with `node cli/agent.cjs
 node cli/agent.cjs --help
 node cli/agent.cjs doctor
 node cli/agent.cjs browser scenes
+node cli/agent.cjs --scene k3 browser tabs
+node cli/agent.cjs --scene k3 browser locks
+node cli/agent.cjs --scene k3 browser open https://example.com --new-tab --background
 node cli/agent.cjs --scene smoke browser snap --open-url https://example.com
 node cli/agent.cjs --write --scene smoke browser hover-click ".todo-list li" "button.destroy"
 node cli/agent.cjs desktop apps
@@ -39,8 +42,9 @@ node cli/agent.cjs run --file .\reviewed-workflow.cjs
 5. Keep refs distinct: browser `@e1` (`e1`) and snapshot-qualified desktop `'@s8f3k2p9:e1'` are never interchangeable. Quote `'@s8f3k2p9:e1'` in PowerShell.
 6. Every workflow step requires `step(name, action, verify)` where `verify` returns `true`. Preserve `disposition`; never auto-retry `unknown`, `uncertain`, or `delivered_unverified` actions.
 
-## Dedicated browser & credential rules
+## Dedicated browser, single-port concurrency & credential rules
 
-1. Default to a dedicated debug window via `lib/profile/Start-DebugBrowser.ps1` under `%LOCALAPPDATA%\AgentBrowserBridge\profiles`. Never attach the daily default browser unless the user explicitly asks again; never close business tabs or user browsers automatically.
+1. Default to a dedicated debug window via `lib/profile/Start-DebugBrowser.ps1` under `%LOCALAPPDATA%\AgentBrowserBridge\profiles`. Check with `-CheckOnly -Json` first; if running inside an isolated Agent desktop (`ERR_HIDDEN_DESKTOP_LAUNCH`), ask the user to open the desktop shortcut (provisioned via `lib/profile/Setup-DebugShortcuts.ps1`) rather than forcing a hidden launch. Never attach the daily default browser unless the user explicitly asks again; never close business tabs or user browsers automatically.
+2. **Single-port multi-page concurrency**: one browser port multiplexes multiple pages via flat CDP sessions (`runConcurrentTabs` in JS, or `browser open <url> --new-tab --background` followed by `--target <id>` in CLI, plus `browser locks` / `browser tabs` to inspect leases). Cross-origin tabs run concurrently; same-origin writes stay serial while read-only workflows can opt into `allowSameOriginParallel: true`.
 2. Look up credentials in the local Obsidian `密码簿.md` when authorized; pass secrets via `--stdin` or `--env VAR`, never on `argv` or in logs/commits.
 3. `npm test` runs headless unit/contract checks; `npm run smoke:workflow` runs isolated cooperative browser + desktop smoke without physical input. Report fixture tests and real-application runs separately.

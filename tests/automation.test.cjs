@@ -260,3 +260,66 @@ test('cooperative hover stays in the leased page and preserves read-only protect
   assert.deepEqual(sent,{method:'Input.dispatchMouseEvent',args:{type:'mouseMoved',x:10,y:20,button:'none'}});
   await createAutomation({},deps).browser.withDedicatedTab({url:'about:blank'},async page=>{await assert.rejects(page.hover('.todo-list li','fixtureGuard'),{code:'READ_ONLY_BLOCKED'});});
 });
+
+test('automation browser runConcurrentTabs wraps pages cleanly and restricts same-origin parallel writes', async () => {
+  const deps = dependencies();
+  deps.cdp.listActiveLeases = (opts) => ({ lockDir: temporary, port: opts.port, uiLock: null, targetLeases: [] });
+  deps.cdp.runConcurrentTabs = async (tasks, opts) => {
+    deps.calls.push({ kind: 'concurrent', opts, count: tasks.length });
+    return Promise.all(tasks.map(async (t, i) => ({
+      index: i,
+      id: t.id || `tab-${i + 1}`,
+      ok: true,
+      value: await t.fn({ port: opts.port, targetId: `t-${i}`, autoUiLock: opts.autoUiLock, readOnly: opts.readOnly }, { targetId: `t-${i}` }),
+    })));
+  };
+
+  const roApi = createAutomation({ readOnly: true }, deps);
+  const leases = await roApi.browser.listActiveLeases();
+  assert.equal(leases.port, 9229);
+
+  const out = await roApi.browser.runConcurrentTabs([
+    {
+      id: 'a',
+      url: 'https://example.test/1',
+      fn: async (page) => {
+        assert.equal(page.send, undefined, 'Raw CDP escape must not exist on wrapped page');
+        assert.equal(await page.readUnique('#x', 'true'), 'observed');
+        return page.targetId;
+      },
+    },
+  ], { allowSameOriginParallel: true, maxConcurrency: 2 });
+  assert.equal(out[0].ok, true);
+  assert.equal(out[0].value, 't-0');
+
+  const rwApi = createAutomation({ readOnly: false }, deps);
+  await assert.rejects(
+    rwApi.browser.runConcurrentTabs([{ url: 'https://example.test/1', fn: async () => {} }], { allowSameOriginParallel: true }),
+    { code: 'POLICY_DENIED' }
+  );
+  await assert.rejects(
+    roApi.browser.runConcurrentTabs([{ url: 'https://example.test/1', readOnly: false, fn: async () => {} }]),
+    { code: 'POLICY_DENIED' }
+  );
+});
+
+test('cli/agent.cjs validates browser open and browser locks arguments', () => {
+  const runAgent = args => spawnSync(process.execPath, [path.join(root, 'cli/agent.cjs'), ...args], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, LOCALAPPDATA: temporary },
+  });
+
+  const helpRes = runAgent(['browser', '--help']);
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /\bopen\b/);
+  assert.match(helpRes.stdout, /\blocks\b/);
+
+  const badUrl = runAgent(['--scene', 'smoke', 'browser', 'open', 'javascript:alert(1)']);
+  assert.equal(badUrl.status, 1);
+  assert.equal(JSON.parse(badUrl.stdout).error.code, 'INVALID_ARGS');
+
+  const badLocks = runAgent(['--scene', 'smoke', 'browser', 'locks', 'extra-arg']);
+  assert.equal(badLocks.status, 1);
+  assert.equal(JSON.parse(badLocks.stdout).error.code, 'INVALID_ARGS');
+});

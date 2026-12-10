@@ -44,7 +44,7 @@ Commands:
                                         reconnect
 
 Global Flags:
-  --scene <name>      场景预设 (默认 k3=9224; 管理中心 k3-admin=9232; 嘉立创 lceda=9234/9224; 公司 Chrome=9222)
+  --scene <name>      场景预设 (本机有 C:\\ChromeDebugProfile 时默认 chrome=9222；否则默认 k3=9224；另有 k3-admin=9232 / lceda=9234 / smoke)
   --port <number>     显式覆盖调试端口
   --url <substr>      按 URL 子串筛选标签页
   --target <id>       按精确 targetId 绑定标签页
