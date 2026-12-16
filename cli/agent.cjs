@@ -101,9 +101,9 @@ Options: --app <alias|exe>, --text <visibleText>, [--region full|header|sidebar|
   'desktop:ensure-ready': `desktop ensure-ready
 Options: --app <alias|exe>, [--window-id w-...], [--title-includes substr], [--launch], [--focus|--no-focus], [--no-restore]`,
   browser: `Browser subcommands (node cli/agent.cjs [--scene chrome] browser <subcommand> ...):
-  scenes | tabs | locks | open | snap | read | click | hover | hover-click | fill | type | select | wait | press | shot | close
-  Multi-tab concurrency: use "browser open <url> --new-tab --background" to get isolated targetIds, then pin actions with "--target <id>".
-  Company default: --scene chrome (C:\\ChromeDebugProfile @ 9222) when that profile exists.`,
+  scenes | tabs | locks | open | mark | unmark | snap | read | click | hover | hover-click | fill | type | select | wait | press | shot | close
+  Background isolation: use "browser open <url> --new-window --background" for a separate non-minimized AI window, or "--no-activate" in exclusive mode to suppress focus jumps.
+  Tab control badge: active controlled tabs automatically show "[AI] " + green AI favicon ("browser mark" / "browser unmark" to toggle manually; pass "--no-tab-indicator" to disable).`,
   route: `route: choose optimal automation channel
   Structured: node cli/agent.cjs route --url https://... | --app notepad.exe | --file data.csv
   Quick hint: node cli/agent.cjs route "对微信窗口截图并发消息"`,
@@ -126,7 +126,9 @@ Single canonical CLI — do NOT call legacy PowerShell helpers or spawn per-step
   node cli/agent.cjs browser scenes
   node cli/agent.cjs --scene chrome browser tabs
   node cli/agent.cjs --scene chrome browser locks [--all]
-  node cli/agent.cjs --scene chrome browser open https://example.com [--new-tab] [--background]
+  node cli/agent.cjs --scene chrome browser open https://example.com [--new-tab|--new-window] [--background]
+  node cli/agent.cjs --scene chrome browser mark [--target <id>|--url <substr>] [--label AI] [--tone ok|warn|busy|info] [--hold-ms N]
+  node cli/agent.cjs --scene chrome browser unmark [--target <id>|--url <substr>]
   node cli/agent.cjs --scene chrome browser snap --open-url https://example.com [--find KW] [--all]
   node cli/agent.cjs --scene smoke browser read e1
   node cli/agent.cjs --write --scene smoke browser click e3 [--box] [--no-diff]
@@ -160,11 +162,13 @@ Single canonical CLI — do NOT call legacy PowerShell helpers or spawn per-step
   node cli/agent.cjs run --file trusted-workflow.cjs
 
 Browser options: --url <substr>, --open-url <https://...>, --target <id>, --guard <expr>,
-                 --new-tab (open fresh tab), --background (keep tab unfocused),
+                 --new-tab (open fresh tab), --new-window (open isolated window), --background (keep unfocused),
+                 --label <text>, --tone <ok|warn|busy|info>, --hold-ms <N>,
                  --find <kw>, --selector <sel>, --all (include non-interactive nodes),
                  --box (box mouse click), --no-diff (skip post-action snapshot/diff),
                  --enter, --stdin, --env <VAR>, --out <path>
-Task options: --write, --mode cooperative|exclusive, --timeout-ms N,
+Task options: --write, --mode cooperative|exclusive, --no-activate (never steal focus),
+              --no-tab-indicator (disable [AI] tab strip badge), --timeout-ms N,
               --scene NAME, --port PORT,
               --binary ABSOLUTE_PATH, --expected-version VERSION, --config PATH,
               --target-window WINDOW_ID (coordinate input target preflight)
@@ -195,6 +199,12 @@ function parse(argv) {
     if (arg === '--write') {
       if (options.readOnly !== undefined) throw fail('INVALID_ARGS', 'Repeated task option');
       options.readOnly = false;
+    } else if (arg === '--no-activate') {
+      if (options.noActivate !== undefined) throw fail('INVALID_ARGS', 'Repeated task option');
+      options.noActivate = true;
+    } else if (arg === '--no-tab-indicator') {
+      if (options.tabIndicator !== undefined) throw fail('INVALID_ARGS', 'Repeated task option');
+      options.tabIndicator = false;
     } else if (GLOBAL_VALUE_FLAGS[arg]) {
       const key = GLOBAL_VALUE_FLAGS[arg];
       if (options[key] !== undefined) throw fail('INVALID_ARGS', 'Repeated task option');
@@ -244,11 +254,15 @@ function parseBrowserSubArgs(args) {
     find: '',
     selector: '',
     out: '',
+    label: '',
+    tone: '',
+    holdMs: undefined,
     all: false,
     box: false,
     enter: false,
     noDiff: false,
     newTab: false,
+    newWindow: false,
     background: false,
     fromStdin: false,
     envVar: '',
@@ -263,12 +277,25 @@ function parseBrowserSubArgs(args) {
     else if (a === '--find') flags.find = args[++i] || '';
     else if (a === '--selector') flags.selector = args[++i] || '';
     else if (a === '--out') flags.out = args[++i] || '';
-    else if (a === '--env') flags.envVar = args[++i] || '';
+    else if (a === '--label') {
+      const v = args[++i];
+      if (v === undefined || v.startsWith('--')) throw fail('INVALID_ARGS', 'Missing value for --label');
+      flags.label = v;
+    } else if (a === '--tone') {
+      const v = args[++i];
+      if (v === undefined || v.startsWith('--')) throw fail('INVALID_ARGS', 'Missing value for --tone');
+      flags.tone = v;
+    } else if (a === '--hold-ms') {
+      const v = args[++i];
+      if (v === undefined || v.startsWith('--')) throw fail('INVALID_ARGS', 'Missing value for --hold-ms');
+      flags.holdMs = Number(v);
+    } else if (a === '--env') flags.envVar = args[++i] || '';
     else if (a === '--all') flags.all = true;
     else if (a === '--box') flags.box = true;
     else if (a === '--enter') flags.enter = true;
     else if (a === '--no-diff') flags.noDiff = true;
     else if (a === '--new-tab') flags.newTab = true;
+    else if (a === '--new-window') flags.newWindow = true;
     else if (a === '--background') flags.background = true;
     else if (a === '--stdin') flags.fromStdin = true;
     else if (a.startsWith('--')) throw fail('INVALID_ARGS', `Unknown browser option ${a}`);
@@ -319,7 +346,7 @@ function attachSnapshotAndDiff(cdp, prevState, after) {
 async function executeBrowserCommand(options, args, sceneSpec) {
   if (!args.length || args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
     if (!args.length) {
-      throw fail('INVALID_ARGS', 'browser requires a subcommand (scenes|tabs|locks|open|snap|read|click|hover|hover-click|fill|type|select|wait|close|press|shot)');
+      throw fail('INVALID_ARGS', 'browser requires a subcommand (scenes|tabs|locks|open|mark|unmark|snap|read|click|hover|hover-click|fill|type|select|wait|close|press|shot)');
     }
     return { helpText: getSubcommandHelp('browser') };
   }
@@ -355,8 +382,10 @@ async function executeBrowserCommand(options, args, sceneSpec) {
         return {
           id: t.id,
           title: t.title,
+          cleanTitle: cdp.stripTabIndicatorPrefix(t.title || ''),
           url: t.url,
           leased: Boolean(lease),
+          controlled: Boolean(lease),
           ...(lease ? { leaseOwner: lease.ownerTag, leasePid: lease.pid } : {}),
         };
       });
@@ -392,12 +421,12 @@ async function executeBrowserCommand(options, args, sceneSpec) {
         throw fail('BROWSER_NOT_CONFIGURED', 'Configure a strict dedicated browser identity or pass --scene <name>');
       }
       await cdp.identity.verify();
-      const background = flags.background || options.mode !== 'exclusive';
+      const background = flags.background || Boolean(options.noActivate) || options.mode !== 'exclusive';
       const browser = await cdp.connectBrowser({ quiet: true });
       try {
         let targetId = null;
         let reused = false;
-        if (!flags.newTab && targetUrl !== 'about:blank') {
+        if (!flags.newTab && !flags.newWindow && targetUrl !== 'about:blank') {
           const raw = await cdp.listTargets(browser);
           const leasedIds = new Set(cdp.listActiveLeases({ port: cfg.port }).targetLeases.map(l => l.targetId));
           const hit = (raw || []).find(t => (
@@ -412,7 +441,11 @@ async function executeBrowserCommand(options, args, sceneSpec) {
           }
         }
         if (!targetId) {
-          const created = await browser.send('Target.createTarget', { url: targetUrl, background });
+          const created = await browser.send('Target.createTarget', {
+            url: targetUrl,
+            newWindow: Boolean(flags.newWindow),
+            background,
+          });
           targetId = created.targetId;
         }
         let info = { url: targetUrl, title: '' };
@@ -444,8 +477,68 @@ async function executeBrowserCommand(options, args, sceneSpec) {
           url: info.url,
           title: info.title,
           reused,
+          newWindow: Boolean(flags.newWindow),
           background,
         };
+      } finally {
+        browser.close();
+      }
+    });
+  }
+
+  if (sub === 'mark' || sub === 'unmark') {
+    if (pos.length) throw fail('INVALID_ARGS', `browser ${sub} takes no positional arguments`);
+    const tone = flags.tone || 'ok';
+    if (sub === 'mark' && !['ok', 'busy', 'info', 'warn'].includes(tone)) {
+      throw fail('INVALID_ARGS', 'browser mark --tone must be ok, busy, info, or warn');
+    }
+    if (sub === 'mark' && flags.holdMs !== undefined && (!Number.isInteger(flags.holdMs) || flags.holdMs < 1000 || flags.holdMs > 300000)) {
+      throw fail('INVALID_ARGS', 'browser mark --hold-ms must be an integer from 1000 to 300000');
+    }
+    return exclusiveLock(options, async () => {
+      const cdp = require('../lib/cdp');
+      const cfg = cdp.resolveConfig();
+      if (!cfg.strict || !cfg.profile || !cfg.browser || !cfg.proxy || cfg.attachExisting) {
+        throw fail('BROWSER_NOT_CONFIGURED', 'Configure a strict dedicated browser identity or pass --scene <name>');
+      }
+      await cdp.identity.verify();
+      const criteria = await resolveBrowserTargetCriteria(cdp, flags, sceneSpec?.urlIncludes);
+      const browser = await cdp.connectBrowser({ quiet: true });
+      try {
+        const raw = await cdp.listTargets(browser);
+        const pages = (raw || []).filter(t => (
+          t.type === 'page'
+          && !String(t.url || '').startsWith('devtools://')
+          && !String(t.url || '').startsWith('chrome-extension://')
+        ));
+        const matches = criteria.id
+          ? pages.filter(p => p.id === criteria.id)
+          : pages.filter(p => String(p.url || '').includes(criteria.urlIncludes || ''));
+        if (matches.length === 0) throw fail('TARGET_NOT_FOUND', `No matching browser tab found to ${sub}`);
+        if (matches.length > 1) throw fail('INVALID_ARGS', `Multiple tabs (${matches.length}) matched; pass --target <id>`);
+        const target = matches[0];
+        cdp.assertNotLeasedByOtherProcess(target.id, { port: cfg.port });
+        let session = null;
+        try {
+          session = await cdp.attachTarget(browser, target.id);
+          if (sub === 'mark') {
+            const label = flags.label || 'AI';
+            const res = await cdp.installTabIndicator(session, {
+              allowBlank: true,
+              label,
+              tone,
+              autoExpireMs: Number(flags.holdMs) || 180000,
+              persistAcrossNavigation: false,
+            });
+            return { port: cfg.port, targetId: target.id, marked: Boolean(res?.active), tone, label };
+          }
+          const res = await cdp.clearTabIndicator(session);
+          return { port: cfg.port, targetId: target.id, unmarked: Boolean(res?.restored) };
+        } finally {
+          if (session) {
+            try { await session.closeAsync(); } catch {}
+          }
+        }
       } finally {
         browser.close();
       }
@@ -505,7 +598,15 @@ async function executeBrowserCommand(options, args, sceneSpec) {
   }
 
   return exclusiveLock(options, async (_assertHeld, leaseSignal) => {
-    const automation = createAutomation({ ...options, signal: leaseSignal });
+    const cliHoldMs = options.tabIndicator === false
+      ? 0
+      : (Number(process.env.BROWSER_BRIDGE_TAB_INDICATOR_HOLD_MS) || 15000);
+    const automation = createAutomation({
+      ...options,
+      ...(options.tabIndicator !== undefined ? { tabIndicator: options.tabIndicator } : {}),
+      tabIndicatorHoldMs: cliHoldMs,
+      signal: leaseSignal,
+    });
     const cdp = require('../lib/cdp');
     const runOnPage = async (page) => {
       const guard = flags.guard;

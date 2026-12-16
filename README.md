@@ -74,17 +74,19 @@ await cdp.withDedicatedTab({ url: 'https://example.com', ownerTag: 'agent-A' }, 
 });
 ```
 
-## Multi-agent single-port concurrency (0.6.0–0.9.0)
+## Multi-agent single-port concurrency & zero-focus-steal background mode (0.6.0–0.10.0)
 
-One dedicated debug browser port can drive multiple pages concurrently over a single multiplexed CDP WebSocket (`connectBrowser()` + flat `sessionId`s):
+One dedicated debug browser port can drive multiple pages concurrently over a single multiplexed CDP WebSocket (`connectBrowser()` + flat `sessionId`s) without jumping focus away from the user's active tab or window:
 
 | Mechanism | API / CLI | Role |
 | --- | --- | --- |
 | Target lease | `acquireTargetLease` / `withDedicatedTab` / `withLeasedTarget` | One task per `targetId`; conflict throws `CDP_TARGET_LEASED` |
 | UI short lock | `withUiLock` (auto via `page.autoUiLock`) | Serialize click / fill / drag / key / screenshot on one port |
-| Non-stealing attach | `activate: 'on-demand' \| 'never' \| 'always'` | Default `'on-demand'` enables `Emulation.setFocusEmulationEnabled` without stealing OS/tab focus on attach |
+| Non-stealing attach | `activate: 'on-demand' \| 'never' \| 'always'`, `--no-activate` | Default `'on-demand'` never activates on semantic `fillNative`/`typeKeysSafe`/`clickNative`/`hover`/`hoverAndClick(CSS)`/`pressKey`; `'never'` / `--no-activate` suppresses `Target.activateTarget` even on screenshots and box clicks |
+| Isolated background window | `browser open <url> --new-window --background` | Opens a separate non-minimized AI window (with `CalculateNativeWinOcclusion` disabled in `launch-profiles.json`) so screenshots and canvas/box clicks work silently behind user windows |
+| Tab strip AI indicator | `installTabIndicator` / `browser mark` / `browser unmark` / `--no-tab-indicator` | Marks controlled HTTP(S) tabs in the tab bar with `[AI] ` (or `[AI待验证] ` during human auth wait), a green/amber SVG `AI` favicon, and a 2px top edge bar — stripped from snapshots/screenshots and auto-restored on exit/expiry |
 | Single-port runner | `runConcurrentTabs(tasks, opts)` / `automation.browser.runConcurrentTabs` | Cross-origin parallel execution over one WS; same-origin serial by default (`allowSameOriginParallel: true` in read-only mode) |
-| CLI tab allocation | `browser open <url> [--new-tab] [--background]` & `browser locks` | Allocate isolated `targetId`s and inspect active leases / UI lock before pinning `--target <id>` |
+| CLI tab allocation | `browser open <url> [--new-tab\|--new-window] [--background]` & `browser locks` | Allocate isolated `targetId`s and inspect active leases / UI lock before pinning `--target <id>` |
 
 Recommended JS pattern (one browser connection, multiple concurrent tabs):
 
@@ -96,13 +98,18 @@ const results = await cdp.runConcurrentTabs([
 ], { maxConcurrency: 4 });
 ```
 
-CLI concurrent pattern (run from parallel terminals/agents against one port):
+CLI concurrent & zero-focus-steal background pattern (run against an isolated window or background tab without interrupting your foreground work):
 
 ```powershell
-node cli/agent.cjs --scene k3 browser open https://site-a.example.com --new-tab --background
+# Separate non-minimized AI window (supports silent screenshots & box clicks with --no-activate):
+node cli/agent.cjs --scene k3 browser open https://site-a.example.com --new-window --background
+node cli/agent.cjs --scene k3 --mode exclusive --no-activate browser shot --target <TARGET_ID_A>
+
+# Or parallel background tabs on the same window:
 node cli/agent.cjs --scene k3 browser open https://site-b.example.com --new-tab --background
-node cli/agent.cjs --scene k3 browser snap --target <TARGET_ID_A>
 node cli/agent.cjs --scene k3 browser snap --target <TARGET_ID_B>
+node cli/agent.cjs --scene k3 browser mark --target <TARGET_ID_B> --label "AI"
+node cli/agent.cjs --scene k3 browser unmark --target <TARGET_ID_B>
 node cli/agent.cjs --scene k3 browser locks
 ```
 

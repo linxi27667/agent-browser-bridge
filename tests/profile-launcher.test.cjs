@@ -140,6 +140,7 @@ test('Canonical launch-profiles.json and LaunchProfileSpec emit standard ABB fla
   assert.equal(spec.browsers.Chrome.defaultPort, 9222);
   assert.equal(spec.browsers.Chrome.shortcutName, 'ChromeDebug.lnk');
   assert.ok(spec.commonFlags.includes('--remote-allow-origins=http://agent-browser-bridge.invalid'));
+  assert.ok(spec.commonFlags.includes('--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msEdgeSleepingTabs'));
 
   const res = runPwshJson(`
     $edgeDef   = Resolve-DebugProfileDefaults -Browser Edge -Scene default

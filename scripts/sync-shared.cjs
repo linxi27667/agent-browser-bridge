@@ -34,6 +34,7 @@ const SHARED = [
 
 const walk = (root, rel) => {
   const abs = path.join(root, rel);
+  if (!fs.existsSync(abs)) return [];
   if (fs.statSync(abs).isFile()) return [rel.replace(/\\/g, '/')];
   return fs.readdirSync(abs).flatMap((n) => walk(root, path.join(rel, n)));
 };

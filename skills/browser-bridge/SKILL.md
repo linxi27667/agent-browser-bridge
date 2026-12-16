@@ -19,7 +19,10 @@ node cli/agent.cjs doctor
 node cli/agent.cjs browser scenes
 node cli/agent.cjs --scene k3 browser tabs
 node cli/agent.cjs --scene k3 browser locks
-node cli/agent.cjs --scene k3 browser open https://example.com --new-tab --background
+node cli/agent.cjs --scene k3 browser open https://example.com --new-window --background
+node cli/agent.cjs --scene k3 --mode exclusive --no-activate browser shot --target <TARGET_ID>
+node cli/agent.cjs --scene k3 browser mark --target <TARGET_ID> --label AI
+node cli/agent.cjs --scene k3 browser unmark --target <TARGET_ID>
 node cli/agent.cjs --scene smoke browser snap --open-url https://example.com
 node cli/agent.cjs --write --scene smoke browser hover-click ".todo-list li" "button.destroy"
 node cli/agent.cjs desktop apps
@@ -45,6 +48,6 @@ node cli/agent.cjs run --file .\reviewed-workflow.cjs
 ## Dedicated browser, single-port concurrency & credential rules
 
 1. Default to a dedicated debug window via `lib/profile/Start-DebugBrowser.ps1` under `%LOCALAPPDATA%\AgentBrowserBridge\profiles`. Check with `-CheckOnly -Json` first; if running inside an isolated Agent desktop (`ERR_HIDDEN_DESKTOP_LAUNCH`), ask the user to open the desktop shortcut (provisioned via `lib/profile/Setup-DebugShortcuts.ps1`) rather than forcing a hidden launch. Never attach the daily default browser unless the user explicitly asks again; never close business tabs or user browsers automatically.
-2. **Single-port multi-page concurrency**: one browser port multiplexes multiple pages via flat CDP sessions (`runConcurrentTabs` in JS, or `browser open <url> --new-tab --background` followed by `--target <id>` in CLI, plus `browser locks` / `browser tabs` to inspect leases). Cross-origin tabs run concurrently; same-origin writes stay serial while read-only workflows can opt into `allowSameOriginParallel: true`.
-2. Look up credentials in the local Obsidian `密码簿.md` when authorized; pass secrets via `--stdin` or `--env VAR`, never on `argv` or in logs/commits.
-3. `npm test` runs headless unit/contract checks; `npm run smoke:workflow` runs isolated cooperative browser + desktop smoke without physical input. Report fixture tests and real-application runs separately.
+2. **Single-port multi-page concurrency & zero-focus-steal background mode (v0.10.0)**: one browser port multiplexes multiple pages via flat CDP sessions (`runConcurrentTabs` in JS, or `browser open <url> --new-tab|--new-window --background` followed by `--target <id>` in CLI, plus `browser locks` / `browser tabs` to inspect leases). Semantic actions (`snap`, `read`, `clickNative`, `fillNative`, `typeKeysSafe`, `hover`, CSS `hoverAndClick`, `pressKey`) never steal OS/tab focus; pass `--no-activate` with `--mode exclusive` when driving a separate non-minimized AI window (`--new-window --background`) so even screenshots and box clicks stay silent. Active controlled HTTP(S) tabs automatically display a green `AI` favicon + `[AI] ` title prefix (amber `[AI待验证] ` when waiting for human auth), toggleable manually via `browser mark`/`unmark` or disabled via `--no-tab-indicator`. Cross-origin tabs run concurrently; same-origin writes stay serial while read-only workflows can opt into `allowSameOriginParallel: true`.
+3. Look up credentials in the local Obsidian `密码簿.md` when authorized; pass secrets via `--stdin` or `--env VAR`, never on `argv` or in logs/commits.
+4. `npm test` runs headless unit/contract checks; `npm run smoke:workflow` runs isolated cooperative browser + desktop smoke without physical input. Report fixture tests and real-application runs separately.

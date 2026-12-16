@@ -1110,9 +1110,19 @@ test('deliverChatSessionVerified supports sidebar wheel-scroll fallback, clickTe
 });
 
 test('wechat preset strictly isolates WXWork.exe and folds WinRT CJK radical splits', () => {
-  const wechatSpec = appRegistry.resolveAppSpec('wechat');
-  const weixinExeSpec = appRegistry.resolveAppSpec('Weixin.exe');
-  const wxPathSpec = appRegistry.resolveAppSpec('C:\\Program Files\\Tencent\\Weixin\\Weixin.exe');
+  const tmpWxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'abb-wx-spec-'));
+  const dummyWxExe = path.join(tmpWxDir, 'Weixin.exe');
+  fs.writeFileSync(dummyWxExe, '');
+  let wechatSpec;
+  let weixinExeSpec;
+  let wxPathSpec;
+  try {
+    wechatSpec = appRegistry.resolveAppSpec('wechat');
+    weixinExeSpec = appRegistry.resolveAppSpec('Weixin.exe');
+    wxPathSpec = appRegistry.resolveAppSpec(dummyWxExe);
+  } finally {
+    try { fs.rmSync(tmpWxDir, { recursive: true, force: true }); } catch {}
+  }
   const wecomSpec = appRegistry.resolveAppSpec('wecom');
 
   const mixedWindows = [

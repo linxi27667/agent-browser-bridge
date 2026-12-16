@@ -61,6 +61,8 @@ Global Flags:
   --stdin             从标准输入读取文本
   --settle <ms>       动作后等待页面稳定毫秒数（默认 350）
   --no-diff           动作后跳过自动快照与增量 diff
+  --background        静默后台模式（等同 --no-activate，全程不切标签/不抢前台焦点）
+  --no-tab-indicator  禁用标签栏 [AI] 绿色受控标识
   --out <file.png>    shot 指定输出 PNG 路径`);
 }
 
@@ -83,6 +85,8 @@ function parseCli(argv) {
     fromStdin: false,
     settleMs: 350,
     noDiff: false,
+    background: false,
+    noTabIndicator: false,
     out: '',
     exclude: '',
     also: '',
@@ -114,6 +118,8 @@ function parseCli(argv) {
     else if (a === '--stdin') opts.fromStdin = true;
     else if (a === '--settle') opts.settleMs = Math.max(0, Number(argv[++i]) || 0);
     else if (a === '--no-diff') opts.noDiff = true;
+    else if (a === '--background' || a === '--no-activate') opts.background = true;
+    else if (a === '--no-tab-indicator') opts.noTabIndicator = true;
     else if (a === '--out' || a === '-o') opts.out = argv[++i] || '';
     else if (a === '--exclude') opts.exclude = argv[++i] || '';
     else if (a === '--also') opts.also = argv[++i] || '';
@@ -338,6 +344,8 @@ async function main() {
       await cdp.withLeasedTarget({ id: tabInfo.targetId }, {
         port: spec.port,
         ownerTag: `abb:lceda-${sub}`,
+        ...(opts.background ? { activate: 'never', background: true } : {}),
+        ...(opts.noTabIndicator ? { tabIndicator: false } : {}),
       }, async (page) => {
         const innerBrowser = await connectBrowserCompat(cdp);
         try {
@@ -361,10 +369,16 @@ async function main() {
   const criteria = await selectTargetCriteria(cdp, spec, opts);
   const guard = opts.guard || spec.defaultGuard || 'true';
 
+  const abbHoldMs = opts.noTabIndicator
+    ? 0
+    : (Number(process.env.BROWSER_BRIDGE_TAB_INDICATOR_HOLD_MS) || 15000);
   await cdp.withLeasedTarget(criteria, {
     port: spec.port,
     readOnly: opts.readOnly,
     ownerTag: `abb:${cmd}`,
+    ...(opts.background ? { activate: 'never', background: true } : {}),
+    ...(opts.noTabIndicator ? { tabIndicator: false } : {}),
+    tabIndicatorHoldMs: abbHoldMs,
   }, async (page, meta) => {
     if (cmd === 'snap' || cmd === 'snapshot') {
       let snapRes;
