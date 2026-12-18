@@ -227,6 +227,7 @@ internal sealed class SimForm : Form {
     this.Bounds = new Rectangle(80, 60, 960, 680);
     this.DoubleBuffered = true;
     this.KeyPreview = true;
+    this.TopMost = !trayHidden;
     foreach (var s in allSessions) history[s] = new List<ChatEntry>();
     sidebarSessions.Add("研发技术讨论群");
     sidebarSessions.Add("部门周报汇总群");
@@ -243,12 +244,14 @@ internal sealed class SimForm : Form {
   public void WakeFromTray() {
     this.ShowInTaskbar = true;
     this.Visible = true;
+    this.TopMost = true;
     this.WindowState = FormWindowState.Normal;
     this.Bounds = new Rectangle(80, 60, 960, 680);
     this.Show();
     this.BringToFront();
     this.Activate();
     this.Invalidate();
+    this.Update();
     SaveState();
   }
 
@@ -288,30 +291,30 @@ internal sealed class SimForm : Form {
   private void HandleClickClient(int x, int y) {
     if (x >= 55 && x <= 275 && y >= 10 && y <= 54) {
       inSearchPopup = true; searchQuery = ""; composerFocused = false;
-      Invalidate(); SaveState(); return;
+      Invalidate(); Update(); SaveState(); return;
     }
     if (x >= 55 && x <= 285 && y >= 68) {
       var rows = inSearchPopup ? FilteredSearch() : sidebarSessions;
       int idx = (y - 68) / 58;
       if (idx >= 0 && idx < rows.Count) {
         activeSession = rows[idx]; inSearchPopup = false; searchQuery = ""; staged.Clear(); composerFocused = false;
-        Invalidate(); SaveState(); return;
+        Invalidate(); Update(); SaveState(); return;
       }
     }
     if (x >= 285 && y >= 440) {
       inSearchPopup = false; composerFocused = true;
-      Invalidate(); SaveState(); return;
+      Invalidate(); Update(); SaveState(); return;
     }
-    composerFocused = false; Invalidate(); SaveState();
+    composerFocused = false; Invalidate(); Update(); SaveState();
   }
 
   private void HandleLogicalCombo(string combo) {
     if (combo == "ctrl+f") {
       inSearchPopup = true; searchQuery = ""; composerFocused = false;
-      Invalidate(); SaveState();
+      Invalidate(); Update(); SaveState();
     } else if (combo == "escape") {
       inSearchPopup = false; searchQuery = "";
-      Invalidate(); SaveState();
+      Invalidate(); Update(); SaveState();
     } else if (combo == "ctrl+v") {
       HandlePaste();
     } else if (combo == "return" || combo == "enter") {
@@ -319,12 +322,12 @@ internal sealed class SimForm : Form {
         var hits = FilteredSearch();
         if (hits.Count > 0) activeSession = hits[0];
         inSearchPopup = false; searchQuery = "";
-        Invalidate(); SaveState(); return;
+        Invalidate(); Update(); SaveState(); return;
       }
       if (composerFocused && staged.Count > 0) {
         history[activeSession].AddRange(staged);
         staged.Clear();
-        Invalidate(); SaveState();
+        Invalidate(); Update(); SaveState();
       }
     }
   }
@@ -360,7 +363,7 @@ internal sealed class SimForm : Form {
 
   private void HandlePaste() {
     if (inSearchPopup) {
-      if (Clipboard.ContainsText()) { searchQuery = Clipboard.GetText().Trim(); Invalidate(); SaveState(); }
+      if (Clipboard.ContainsText()) { searchQuery = Clipboard.GetText().Trim(); Invalidate(); Update(); SaveState(); }
       return;
     }
     if (!composerFocused) return;
@@ -375,7 +378,7 @@ internal sealed class SimForm : Form {
           Thumb = thumb
         });
       }
-      Invalidate(); SaveState(); return;
+      Invalidate(); Update(); SaveState(); return;
     }
     if (Clipboard.ContainsImage()) {
       using (var img = Clipboard.GetImage()) {
@@ -385,13 +388,13 @@ internal sealed class SimForm : Form {
             Label = "[图片:" + img.Width + "x" + img.Height + "]",
             Thumb = new Bitmap(img, new Size(64, 42))
           });
-          Invalidate(); SaveState(); return;
+          Invalidate(); Update(); SaveState(); return;
         }
       }
     }
     if (Clipboard.ContainsText()) {
       string txt = Clipboard.GetText();
-      if (!string.IsNullOrEmpty(txt)) { staged.Add(new ChatEntry { Kind = "text", Label = txt }); Invalidate(); SaveState(); }
+      if (!string.IsNullOrEmpty(txt)) { staged.Add(new ChatEntry { Kind = "text", Label = txt }); Invalidate(); Update(); SaveState(); }
     }
   }
 
@@ -583,10 +586,28 @@ test('Windows live custom-drawn WeCom simulator: tray wake, OCR session switch, 
     return;
   }
   const envInfo = await winHelper.inspectDesktopEnvironment();
-  if (!envInfo.ocrLanguages || envInfo.ocrLanguages.length === 0) {
-    t.skip('No Windows OCR language pack installed');
+  if (!envInfo.ocrLanguages || envInfo.ocrLanguages.length === 0 || !envInfo.ocrLanguages.some(l => /^zh/i.test(l))) {
+    t.skip('No Chinese Windows OCR language pack installed');
     return;
   }
+
+  const waitForChildExit = async (child, timeoutMs = 2500) => {
+    if (!child || child.exitCode !== null || child.killed) {
+      if (!child || child.exitCode !== null) return;
+    }
+    await new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      child.once('exit', done);
+      try { child.kill(); } catch { done(); }
+    });
+  };
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'abb-wecom-e2e-'));
   const simCs = path.join(tmpDir, 'AbbWeComSim.cs');
@@ -689,7 +710,7 @@ test('Windows live custom-drawn WeCom simulator: tray wake, OCR session switch, 
       const groundAfterClick = JSON.parse(fs.readFileSync(stateA, 'utf8'));
       assert.equal(groundAfterClick.activeSession, '部门周报汇总群');
     } finally {
-      try { childA.kill(); } catch {}
+      await waitForChildExit(childA);
     }
 
     // 4. Search-only navigation (Ctrl+F -> paste "文件传输助手" -> dropdown hit)
@@ -718,7 +739,7 @@ test('Windows live custom-drawn WeCom simulator: tray wake, OCR session switch, 
       assert.equal(groundB.sessions['研发技术讨论群'].length, 0);
       assert.equal(groundB.sessions['文件传输助手'].length, 2);
     } finally {
-      try { childB.kill(); } catch {}
+      await waitForChildExit(childB);
     }
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
@@ -883,7 +904,7 @@ test('ensureWindowReady runs Win32 work-area clamp even when already focused and
   }
 });
 
-test('win-helper-v3 detectChatLayout detects split-pane + open right drawer and compact OCR cuts payload >80%', { skip: process.platform !== 'win32' }, async () => {
+test('win-helper-v3 detectChatLayout detects split-pane + open right drawer and compact OCR cuts payload >80%', { skip: process.platform !== 'win32' }, async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'abb-layout-v3-'));
   const imgDrawer = path.join(tmpDir, 'chat-with-drawer.png');
   try {
@@ -907,14 +928,12 @@ test('win-helper-v3 detectChatLayout detects split-pane + open right drawer and 
        $g.DrawLine($pen, 700, 0, 700, 680);
        $g.DrawLine($pen, 285, 440, 700, 440);
        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit;
-       $font = New-Object System.Drawing.Font('Microsoft YaHei', 14, [System.Drawing.FontStyle]::Regular);
+       $font = New-Object System.Drawing.Font('Segoe UI', 11.5, [System.Drawing.FontStyle]::Regular);
        $txtBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(30, 35, 45));
-       $rowPrefix = -join ([char[]](0x4f01,0x4e1a,0x5fae,0x4fe1,0x4f1a,0x8bdd,0x5217,0x8868,0x6d4b,0x8bd5,0x6761,0x76ee));
-       $targetLabel = -join ([char[]](0x6587,0x4ef6,0x4f20,0x8f93,0x52a9,0x624b));
        for ($i = 0; $i -lt 8; $i++) {
-         $g.DrawString(($rowPrefix + $i + ' 10:3' + $i), $font, $txtBrush, 68, (80 + $i * 52));
+         $g.DrawString(('Team Chat ' + $i + ' 10:3' + $i), $font, $txtBrush, 68, (80 + $i * 52));
        }
-       $g.DrawString($targetLabel, $font, $txtBrush, 68, 520);
+       $g.DrawString('Pin File Helper 10:39', $font, $txtBrush, 68, 520);
        $pen.Dispose(); $font.Dispose(); $txtBrush.Dispose();
        $railBrush.Dispose(); $chatBrush.Dispose(); $compBrush.Dispose(); $drawerBrush.Dispose();
        $g.Dispose();
@@ -930,9 +949,15 @@ test('win-helper-v3 detectChatLayout detects split-pane + open right drawer and 
     // True composer center X must sit inside [285..700] (~492px -> ratio ~0.51), NEVER inside the right drawer (>0.72)!
     assert.ok(layout.composerRatio.xRatio > 0.45 && layout.composerRatio.xRatio < 0.58, `Expected composerRatio.xRatio inside central pane, got ${layout.composerRatio.xRatio}`);
 
+    const envInfo = await winHelper.inspectDesktopEnvironment();
+    if (!envInfo.ocrLanguages || envInfo.ocrLanguages.length === 0) {
+      t.skip('No Windows OCR language pack installed');
+      return;
+    }
+
     const bounds = { x: 100, y: 50, width: 960, height: 680 };
-    const verboseOcr = await winHelper.ocrImage(imgDrawer, { region: 'sidebar', find: '文件传输助手', bounds, includeWords: true });
-    const compactOcr = await winHelper.ocrImage(imgDrawer, { region: 'sidebar', find: '文件传输助手', bounds, includeWords: false, includeLines: false });
+    const verboseOcr = await winHelper.ocrImage(imgDrawer, { region: 'sidebar', find: 'File Helper', bounds, includeWords: true });
+    const compactOcr = await winHelper.ocrImage(imgDrawer, { region: 'sidebar', find: 'File Helper', bounds, includeWords: false, includeLines: false });
     assert.equal(verboseOcr.matches.length, 1);
     assert.equal(compactOcr.matches.length, 1);
     assert.deepEqual(compactOcr.matches[0].screen, verboseOcr.matches[0].screen, 'Sub-line word match coordinates must be identical');
